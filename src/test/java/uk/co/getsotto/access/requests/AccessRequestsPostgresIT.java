@@ -33,6 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import uk.co.getsotto.access.environments.CatalogueViewFixture;
 import uk.co.getsotto.access.identity.SottoIdentity;
+import uk.co.getsotto.access.organisations.OrganisationConnectionFixture;
 import uk.co.getsotto.access.organisations.OrganisationConnections;
 import uk.co.getsotto.access.organisations.OrganisationConnections.GrantCheck;
 import uk.co.getsotto.access.sotto.ConnectionApi;
@@ -325,6 +326,11 @@ class AccessRequestsPostgresIT {
 
     @Test
     void dashboardLimitsRecentActivityAndReflectsRetentionAndConnectionChanges() {
+        var databaseConnections = OrganisationConnectionFixture.withDatabase(actor.issuer(), db, tx);
+        doAnswer(invocation -> {
+            databaseConnections.lockActive(invocation.getArgument(0));
+            return null;
+        }).when(connections).lockActive(any());
         Instant now = Instant.parse("2026-10-01T12:00:00Z");
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
         var role = authorise(reviewer, ConnectionApi.Role.ADMIN);
@@ -350,7 +356,8 @@ class AccessRequestsPostgresIT {
         assertThat(requests.dashboard(reviewer, otherOrg).activity()).isEmpty();
         db.update("UPDATE organisation_connections SET active_attempt = ? WHERE issuer = ? AND org_id = ?",
                 replacement, actor.issuer(), org);
-        assertThat(requests.dashboard(reviewer, org).activity()).isEmpty();
+        assertThatThrownBy(() -> requests.dashboard(reviewer, org))
+                .isInstanceOf(OrganisationConnections.MetadataUnavailable.class);
         when(connections.requireMember(org, reviewer)).thenReturn(
                 new OrganisationConnections.Member(actor.issuer(), org, replacement, role));
         assertThat(requests.dashboard(reviewer, org).activity()).hasSize(8);
