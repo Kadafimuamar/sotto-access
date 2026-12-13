@@ -9,8 +9,11 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -21,6 +24,7 @@ import uk.co.getsotto.access.organisations.OrganisationConnections.Member;
 @Service
 @ConditionalOnProperty(name = "access.connections.enabled", havingValue = "true")
 class RequestNotifications {
+    private static final Logger LOG = LoggerFactory.getLogger(RequestNotifications.class);
     private static final int PAGE_SIZE = 12;
 
     record Notice(UUID request, String state, Instant at) {}
@@ -77,7 +81,17 @@ class RequestNotifications {
             }, viewer.reviewer(), PAGE_SIZE + 1, (page - 1L) * PAGE_SIZE,
                     member.issuer(), member.org(), actor.userId());
             if (!grantReminders || !viewer.reviewer() || !inbox.enabled() || page != 1) return inbox;
-            return new Inbox(true, inbox.notices(), inbox.hasNext(), grantDigest(actor, member));
+            // Recover from a failed digest statement while retaining the connection lock and ordinary notices.
+            Object savepoint = tx.createSavepoint();
+            try {
+                return new Inbox(true, inbox.notices(), inbox.hasNext(), grantDigest(actor, member));
+            } catch (DataAccessException failure) {
+                tx.rollbackToSavepoint(savepoint);
+                LOG.warn("Unable to load awaiting grant digest ({})", failure.getClass().getSimpleName());
+                return inbox;
+            } finally {
+                tx.releaseSavepoint(savepoint);
+            }
         });
     }
 

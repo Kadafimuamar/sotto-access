@@ -163,6 +163,25 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
+    void reviewerStillSeesOrdinaryNoticesWhenTheDigestQueryFails() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        var notifications = reminders(Instant.now(), true);
+        notifications.setEnabled(reviewer, org, true);
+        UUID id = requests.submit(actor, org, "env", null).open().id();
+
+        db.execute("ALTER TABLE access_requests RENAME COLUMN grant_absent_attempt TO unavailable");
+        try {
+            var inbox = notifications.inbox(reviewer, org, 1);
+            assertThat(inbox.enabled()).isTrue();
+            assertThat(inbox.grantDigest()).isNull();
+            assertThat(inbox.notices()).extracting(RequestNotifications.Notice::request).containsExactly(id);
+        } finally {
+            db.execute("ALTER TABLE access_requests RENAME COLUMN unavailable TO grant_absent_attempt");
+        }
+    }
+
+    @Test
     void reviewerSeesRequestCreatedAfterOptInEvenIfSubmissionTransactionStartedEarlier() {
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
         authorise(reviewer, ConnectionApi.Role.ADMIN);
