@@ -44,9 +44,15 @@ Send a UUID in `Idempotency-Key` on each POST. Reuse the same key and payload if
 is lost. A successful retry returns the original request ID and result state after checking current
 authority. Fetch the request history to see any later result. Keys are scoped to issuer, organisation,
 actor and operation, and are removed when the request history expires. A different payload under the
-same key returns 409. Request reasons and decline notes use the same 500-character plain text limit
+same key returns 409. A request can retain up to eight submission keys. Further new keys return
+409 with the current state. Recorded keys can still be replayed after unpublication, subject to
+current organisation membership and submission eligibility. Request reasons and decline notes use the same 500-character plain text limit
 as the browser.
 
 For review and withdrawal, send the state the client showed before confirmation. A stale action
 returns 409 with `currentState` when available. Refresh the request before offering a new action.
 An approval records a review decision. The Sotto environment key holder grants access separately.
+
+An Access instance admits up to two concurrent workflow POSTs independently of its eight read
+slots. A saturated action pool returns 503. Slow uploads can temporarily consume the two action
+slots, while browser and workflow read traffic retain their own paths.
