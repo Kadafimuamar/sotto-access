@@ -4,12 +4,14 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -29,6 +31,8 @@ import uk.co.getsotto.access.sotto.WorkflowDelegation;
 @RequestMapping(path = "/api/workflow/{version}", produces = "application/json")
 @ConditionalOnProperty(name = {"access.connections.enabled", "access.workflow-api.enabled"}, havingValue = "true")
 class WorkflowReadController {
+    private static final Pattern BEARER = Pattern.compile("(?i:Bearer) +([A-Za-z0-9_-]{43})");
+
     private final WorkflowDelegation delegation;
     private final WorkflowCursors cursors;
     private final AccessRequests requests;
@@ -107,7 +111,7 @@ class WorkflowReadController {
         UUID requestId;
         try {
             requestId = UUID.fromString(id);
-            if (!requestId.toString().equals(id)) throw new IllegalArgumentException();
+            if (!requestId.toString().equalsIgnoreCase(id)) throw new IllegalArgumentException();
         } catch (IllegalArgumentException malformed) {
             throw new AccessRequests.Missing();
         }
@@ -129,11 +133,9 @@ class WorkflowReadController {
         if (!"v1".equals(version)) throw new UnsupportedVersion();
         var values = request.getHeaders(HttpHeaders.AUTHORIZATION);
         if (!values.hasMoreElements()) throw new WorkflowDelegation.Invalid();
-        String bearer = values.nextElement();
-        if (values.hasMoreElements() || bearer.length() != 50 || !bearer.regionMatches(true, 0, "Bearer ", 0, 7)) {
-            throw new WorkflowDelegation.Invalid();
-        }
-        return delegation.authenticate(bearer.substring(7));
+        var bearer = BEARER.matcher(values.nextElement());
+        if (values.hasMoreElements() || !bearer.matches()) throw new WorkflowDelegation.Invalid();
+        return delegation.authenticate(bearer.group(1));
     }
 
     private String encode(Scope scope, Position position) {
@@ -161,7 +163,7 @@ class WorkflowReadController {
     }
 
     @ExceptionHandler({WorkflowDelegation.Unavailable.class, MetadataUnavailable.class,
-            DataAccessResourceFailureException.class, Failure.class})
+            DataAccessResourceFailureException.class, CannotCreateTransactionException.class, Failure.class})
     ResponseEntity<ErrorBody> unavailable() { return error(503, "unavailable"); }
 
     @ExceptionHandler({AccessDeniedException.class, AccessRequests.EligibilityDenied.class})
