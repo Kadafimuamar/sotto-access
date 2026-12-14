@@ -9,6 +9,10 @@ import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import com.nimbusds.jose.jwk.ECKey;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -36,25 +40,26 @@ public final class SottoClient {
     }
 
     <T> T signedGet(String route, Class<T> type) throws Failure {
-        return signed(base.resolve(checkedRoute(route)), null, type);
+        return exchange(signedRequest(base.resolve(checkedRoute(route)), null), type);
     }
 
     <T> T signedPost(String route, Object payload, Class<T> type) throws Failure {
-        return signed(base.resolve(checkedRoute(route)), json.writeValueAsBytes(payload), type);
+        return exchange(signedRequest(base.resolve(checkedRoute(route)), json.writeValueAsBytes(payload)), type);
     }
 
     JsonNode workflowIntrospect(String token) throws Failure {
-        return signed(base.resolve(WORKFLOW_INTROSPECT_PATH),
-                json.writeValueAsBytes(Map.of("token", token)), JsonNode.class);
+        var request = signedRequest(base.resolve(WORKFLOW_INTROSPECT_PATH),
+                json.writeValueAsBytes(Map.of("token", token)));
+        return decode(sendWithBodyDeadline(request), JsonNode.class);
     }
 
     <T> T scopedGet(OrganisationCredential credential, String route, Class<T> type) throws Failure {
         var request = request(base.resolve(checkedRoute("orgs/" + credential.orgId + "/" + checkedRoute(route))))
-                .header("Authorization", "Bearer " + credential.token).GET();
+                .header("Authorization", "Bearer " + credential.token).GET().build();
         return exchange(request, type);
     }
 
-    private <T> T signed(URI target, byte[] body, Class<T> type) throws Failure {
+    private HttpRequest signedRequest(URI target, byte[] body) {
         var request = request(target);
         String method = body == null ? "GET" : "POST";
         if (body != null) request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
@@ -63,7 +68,7 @@ public final class SottoClient {
         } catch (Exception failure) {
             throw new IllegalStateException("Could not sign the Sotto request", failure);
         }
-        return exchange(request, type);
+        return request.build();
     }
 
     private HttpRequest.Builder request(URI target) {
@@ -82,10 +87,31 @@ public final class SottoClient {
         return route;
     }
 
-    private <T> T exchange(HttpRequest.Builder request, Class<T> type) throws Failure {
+    private HttpResponse<byte[]> sendWithBodyDeadline(HttpRequest request) throws Failure {
+        // The request timeout alone can leave a body read pending after the response headers arrive.
+        long timeoutMillis = request.timeout().orElseThrow().toMillis();
+        var pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+        try {
+            return pending.get(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            pending.cancel(true);
+            throw new Failure(Kind.TIMEOUT, 0, null);
+        } catch (InterruptedException interrupted) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new Failure(Kind.INTERRUPTED, 0, null);
+        } catch (ExecutionException failed) {
+            var kind = failed.getCause() instanceof HttpTimeoutException ? Kind.TIMEOUT : Kind.UNAVAILABLE;
+            throw new Failure(kind, 0, null);
+        } catch (CancellationException cancelled) {
+            throw new Failure(Kind.UNAVAILABLE, 0, null);
+        }
+    }
+
+    private <T> T exchange(HttpRequest request, Class<T> type) throws Failure {
         HttpResponse<byte[]> response;
         try {
-            response = http.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
         } catch (HttpTimeoutException timeout) {
             throw new Failure(Kind.TIMEOUT, 0, null);
         } catch (IOException unavailable) {
@@ -94,6 +120,10 @@ public final class SottoClient {
             Thread.currentThread().interrupt();
             throw new Failure(Kind.INTERRUPTED, 0, null);
         }
+        return decode(response, type);
+    }
+
+    private <T> T decode(HttpResponse<byte[]> response, Class<T> type) throws Failure {
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
             Kind kind = switch (status) {

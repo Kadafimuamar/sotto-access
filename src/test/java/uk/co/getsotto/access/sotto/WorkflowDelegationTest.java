@@ -1,5 +1,6 @@
 package uk.co.getsotto.access.sotto;
 
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
@@ -9,13 +10,23 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -60,7 +71,7 @@ class WorkflowDelegationTest {
         assertThatThrownBy(() -> delegation.authenticate(TOKEN)).isInstanceOf(WorkflowDelegation.Invalid.class);
 
         var requests = ArgumentCaptor.forClass(HttpRequest.class);
-        verify(http, times(2)).send(requests.capture(), any());
+        verify(http, times(2)).sendAsync(requests.capture(), any());
         var first = requests.getAllValues().getFirst();
         assertThat(first.uri()).isEqualTo(URI.create("https://sotto.test/integrations/access/workflow/v1/introspect"));
         assertThat(first.method()).isEqualTo("POST");
@@ -113,8 +124,101 @@ class WorkflowDelegationTest {
         assertUnavailable();
         respond(200, "{\"active\":\"true\"}");
         assertUnavailable();
-        when(http.send(any(), any())).thenThrow(new HttpTimeoutException(TOKEN));
+        when(http.<byte[]>sendAsync(any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new HttpTimeoutException(TOKEN)));
         assertUnavailable();
+    }
+
+    @Test
+    void timesOutWhenTheIssuerSendsHeadersButStallsTheBody() throws Exception {
+        var bodyStarted = new CountDownLatch(1);
+        var finishBody = new CountDownLatch(1);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 100);
+                exchange.getResponseBody().write('{');
+                exchange.getResponseBody().flush();
+                bodyStarted.countDown();
+                finishBody.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        server.start();
+        try (var loopback = HttpClient.newHttpClient(); var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            var exchange = new AtomicReference<CompletableFuture<HttpResponse<byte[]>>>();
+            when(http.<byte[]>sendAsync(any(), any())).thenAnswer(call -> {
+                HttpRequest signed = call.getArgument(0);
+                var timeout = signed.timeout().orElseThrow();
+                assertThat(timeout).isEqualTo(Duration.ofSeconds(10));
+                var request = HttpRequest.newBuilder(uri).timeout(timeout)
+                        .POST(signed.bodyPublisher().orElseThrow()).build();
+                var pending = loopback.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+                exchange.set(pending);
+                return pending;
+            });
+            var attempt = executor.submit(() -> delegation.authenticate(TOKEN));
+            try {
+                assertThat(bodyStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> attempt.get(12, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(WorkflowDelegation.Unavailable.class);
+                assertThat(exchange.get().isCompletedExceptionally()).isTrue();
+            } finally {
+                finishBody.countDown();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void rejectsTheNinthIntrospectionAndReusesReleasedCapacity() throws Exception {
+        var entered = new CountDownLatch(8);
+        var pending = new CompletableFuture<HttpResponse<byte[]>>();
+        var response = reply(200, activeClaims());
+        when(http.<byte[]>sendAsync(any(), any())).thenAnswer(call -> {
+            entered.countDown();
+            return pending;
+        });
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var attempts = new ArrayList<Future<SottoIdentity>>();
+            try {
+                for (int i = 0; i < 8; i++) attempts.add(executor.submit(() -> delegation.authenticate(TOKEN)));
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> executor.submit(() -> delegation.authenticate(TOKEN)).get(1, TimeUnit.SECONDS))
+                        .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(WorkflowDelegation.Unavailable.class);
+                verify(http, times(8)).sendAsync(any(), any());
+            } finally {
+                pending.complete(response);
+            }
+            for (var attempt : attempts) assertThat(attempt.get(5, TimeUnit.SECONDS).userId()).isEqualTo("alice");
+            assertThat(delegation.authenticate(TOKEN).userId()).isEqualTo("alice");
+        }
+    }
+
+    @Test
+    void cancelsIntrospectionAndPreservesTheInterruptFlag() throws Exception {
+        var pending = new CompletableFuture<HttpResponse<byte[]>>();
+        var caller = new CompletableFuture<Thread>();
+        when(http.<byte[]>sendAsync(any(), any())).thenAnswer(call -> {
+            caller.complete(Thread.currentThread());
+            return pending;
+        });
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var attempt = executor.submit(() -> {
+                assertUnavailable();
+                return Thread.currentThread().isInterrupted();
+            });
+            try {
+                caller.get(5, TimeUnit.SECONDS).interrupt();
+                assertThat(attempt.get(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(pending.isCancelled()).isTrue();
+            } finally {
+                pending.cancel(true);
+            }
+        }
     }
 
     private void assertUnavailable() {
@@ -131,12 +235,17 @@ class WorkflowDelegationTest {
                 """.formatted(ISSUER, Instant.now().plusSeconds(120).getEpochSecond());
     }
 
+    private void respond(int status, String body) {
+        var response = reply(status, body);
+        when(http.<byte[]>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
+    }
+
     @SuppressWarnings("unchecked")
-    private void respond(int status, String body) throws Exception {
+    private HttpResponse<byte[]> reply(int status, String body) {
         HttpResponse<byte[]> response = mock(HttpResponse.class);
         when(response.statusCode()).thenReturn(status);
         when(response.body()).thenReturn(body.getBytes(StandardCharsets.UTF_8));
         when(response.headers()).thenReturn(HttpHeaders.of(Map.of(), (name, value) -> true));
-        when(http.send(any(), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any())).thenReturn(response);
+        return response;
     }
 }

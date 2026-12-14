@@ -1,6 +1,7 @@
 package uk.co.getsotto.access.sotto;
 
 import java.time.Instant;
+import java.util.concurrent.Semaphore;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -14,10 +15,12 @@ import uk.co.getsotto.access.identity.SottoRegistration;
 public final class WorkflowDelegation {
     private static final String CLIENT_ID = "sotto-access-cli";
     private static final String SCOPE = "workflow:read";
+    private static final int MAX_CONCURRENT_INTROSPECTIONS = 8;
 
     private final SottoClient client;
     private final String issuer;
     private final String audience;
+    private final Semaphore introspections = new Semaphore(MAX_CONCURRENT_INTROSPECTIONS);
 
     WorkflowDelegation(SottoClient client, SottoRegistration registration) {
         this.client = client;
@@ -28,11 +31,15 @@ public final class WorkflowDelegation {
     public SottoIdentity authenticate(String token) {
         if (token == null || token.isBlank()) throw new Invalid();
 
+        if (!introspections.tryAcquire()) throw new Unavailable();
+
         JsonNode claims;
         try {
             claims = client.workflowIntrospect(token);
         } catch (SottoClient.Failure | JacksonException | IllegalStateException failure) {
             throw new Unavailable();
+        } finally {
+            introspections.release();
         }
 
         var active = claims.path("active");
