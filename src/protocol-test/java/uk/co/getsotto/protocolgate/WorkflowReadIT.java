@@ -9,6 +9,8 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.sql.Timestamp;
+import java.time.temporal.ChronoUnit;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -21,6 +23,8 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
+import uk.co.getsotto.access.requests.RequestRetention;
 import tools.jackson.databind.JsonNode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -191,7 +195,8 @@ class WorkflowReadIT {
                 assertThat(request(adminWeb, declined, null).statusCode()).isEqualTo(404);
                 assertThat(page(read(api, adminToken, scope + "/environments", 200), false)).hasSize(2);
 
-                assertCompletedContinuation(api, db, requesterToken, org, staging, requester, declined);
+                assertCompletedContinuation(api, db, requesterToken, org, staging, requester, declined,
+                        () -> ReflectionTestUtils.invokeMethod(app.getBean(RequestRetention.class), "expire"));
 
                 call(api, SOTTO.resolve("/auth/logout"), "POST", requester.cookie(), null, 204);
                 error(api, requesterToken, declined.getPath(), 401, "invalid_token");
@@ -206,12 +211,13 @@ class WorkflowReadIT {
     }
 
     private static void assertCompletedContinuation(HttpClient api, JdbcTemplate db, String token,
-            String org, String environment, Owner requester, URI existing) throws Exception {
+            String org, String environment, Owner requester, URI existing, Runnable expire) throws Exception {
         String issuer = FIXTURE.issuer().toString();
         String user = requester.identity().userId();
         var expected = new ArrayList<String>();
         expected.add(id(existing));
         var seeded = new ArrayList<String>();
+        Instant submitted = Instant.now().minus(1, ChronoUnit.DAYS);
         for (int i = 0; i < 15; i++) {
             UUID request = UUID.randomUUID();
             db.update("""
@@ -221,13 +227,13 @@ class WorkflowReadIT {
             // Give the disposable requests the same submission time to exercise the UUID tie-break.
             db.update("""
                     INSERT INTO access.request_history (request_id, state, actor_id, recorded_at)
-                    VALUES (?, 'Pending', ?, TIMESTAMPTZ '2020-01-01 00:00:00+00'),
-                           (?, 'Declined', ?, TIMESTAMPTZ '2020-01-01 00:00:01+00')
-                    """, request, user, request, user);
+                    VALUES (?, 'Pending', ?, ?), (?, 'Declined', ?, ?)
+                    """, request, user, Timestamp.from(submitted), request, user, Timestamp.from(submitted.plusSeconds(1)));
             seeded.add(request.toString());
         }
         seeded.sort(Comparator.reverseOrder());
         expected.addAll(seeded);
+        expire.run();
 
         String path = "/orgs/" + org + "/my-requests?state=completed";
         var firstPage = read(api, token, path, 200);
