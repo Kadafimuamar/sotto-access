@@ -31,3 +31,22 @@ printf 'Authorization: Bearer %s\n' "$ACCESS_WORKFLOW_TOKEN" |
 ```
 
 For the paired development gate, check out Sotto at the revision in `contracts/workflow/sotto-revision` and run `scripts/run-protocol-gate --workflow /path/to/sotto /path/to/caddy`. The gate enables delegation and uses disposable databases and mock sign-in. [Gate setup](protocol-gate.md#run-locally)
+
+## Workflow actions
+
+Actions are off by default. Access requires both `access.workflow-api.enabled=true` and
+`access.workflow-actions.enabled=true`, organisation connections, and a separately consented
+Sotto `workflow:act` delegation. The first issuer release supports `workflow:read`. Issuing action
+delegation is a separate step before these endpoints can serve the CLI. Keep normal browser actions
+available during a rollout or pause.
+
+Send a UUID in `Idempotency-Key` on each POST. Reuse the same key and payload if the response
+is lost. A successful retry returns the original request ID and result state after checking current
+authority. Fetch the request history to see any later result. Keys are scoped to issuer, organisation,
+actor and operation, and are removed when the request history expires. A different payload under the
+same key returns 409. Request reasons and decline notes use the same 500-character plain text limit
+as the browser.
+
+For review and withdrawal, send the state the client showed before confirmation. A stale action
+returns 409 with `currentState` when available. Refresh the request before offering a new action.
+An approval records a review decision. The Sotto environment key holder grants access separately.
