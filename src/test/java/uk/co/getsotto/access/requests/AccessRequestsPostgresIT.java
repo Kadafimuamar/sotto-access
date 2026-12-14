@@ -576,6 +576,37 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
+    void retainedSubmissionReplaysAfterUnpublicationWithoutAcceptingNewWork() {
+        UUID key = UUID.randomUUID();
+        var original = requests.workflowSubmit(actor, org, "env", key, null);
+        db.update("UPDATE environment_publications SET published=false WHERE issuer=? AND org_id=?",
+                actor.issuer(), org);
+        when(connections.readiness(org, actor, "env")).thenReturn(
+                new OrganisationConnections.ReadinessCheck(attempt, Optional.empty()));
+        assertThat(requests.workflowSubmit(actor, org, "env", key, null)).isEqualTo(original);
+        assertThatThrownBy(() -> requests.workflowSubmit(actor, org, "env", UUID.randomUUID(), null))
+                .isInstanceOf(AccessRequests.Missing.class);
+        when(connections.requireMember(org, actor)).thenThrow(new AccessDeniedException("membership ended"));
+        assertThatThrownBy(() -> requests.workflowSubmit(actor, org, "env", key, null))
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void freshSubmissionKeysCannotGrowReceiptsWithoutBound() {
+        UUID firstKey = UUID.randomUUID();
+        var original = requests.workflowSubmit(actor, org, "env", firstKey, null);
+        for (int i = 1; i < 8; i++) {
+            assertThat(requests.workflowSubmit(actor, org, "env", UUID.randomUUID(), null)).isEqualTo(original);
+        }
+        assertThatThrownBy(() -> requests.workflowSubmit(actor, org, "env", UUID.randomUUID(), null))
+                .isInstanceOfSatisfying(AccessRequests.WorkflowConflict.class,
+                        failure -> assertThat(failure.state()).isEqualTo("Pending"));
+        assertThat(requests.workflowSubmit(actor, org, "env", firstKey, null)).isEqualTo(original);
+        assertThat(db.queryForObject("SELECT count(*) FROM workflow_action_retries WHERE request_id = ?",
+                Integer.class, original.id())).isEqualTo(8);
+    }
+
+    @Test
     void exportOnlyEligibilityPermitsOwnWithdrawalAndDeniesSubmissionAndReview() {
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
         authorise(reviewer, ConnectionApi.Role.ADMIN);

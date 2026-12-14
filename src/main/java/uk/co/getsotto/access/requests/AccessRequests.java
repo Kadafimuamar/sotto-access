@@ -116,7 +116,16 @@ class AccessRequests {
         String reason = withLfLineBreaks(suppliedReason);
         if (!validShortText(reason)) throw new WorkflowInvalid();
         reason = trimNote(reason);
-        return intake(actor, org, env, true, reason, retry(key, "submit", env, reason)).open();
+        Retry retry = retry(key, "submit", env, reason);
+        var member = connections.requireMember(org, actor);
+        var policy = eligibility(actor, org, member.activeAttempt());
+        requireEligibility(policy.readHistory() && policy.submit());
+        Open prior = transaction.execute(tx -> {
+            connections.lockActive(member);
+            return replay(actor, org, retry);
+        });
+        if (prior != null) return prior;
+        return intake(actor, org, env, true, reason, retry).open();
     }
 
     private Page intake(SottoIdentity actor, String org, String env, boolean submit, String reason, Retry retry) {
@@ -138,7 +147,7 @@ class AccessRequests {
                     """, rs -> rs.next() ? rs.getString(1) : null, actor.issuer(), org, env, check.activeAttempt());
             if (label == null) throw new Missing();
             Open prior = replay(actor, org, retry);
-            Open open = prior == null ? open(target) : prior;
+            Open open = prior == null ? open(target, retry != null) : prior;
             String problem = null;
             if (submit && open == null && !facts.grantPresent() && facts.reviewerAvailable()) {
                 if (validShortText(reason)) {
@@ -152,6 +161,10 @@ class AccessRequests {
             }
             if (retry != null && prior == null) {
                 if (open == null) throw new WorkflowConflict(null);
+                long receipts = db.queryForObject("""
+                        SELECT count(*) FROM workflow_action_retries WHERE request_id = ? AND operation = 'submit'
+                        """, Long.class, open.id());
+                if (receipts >= 8) throw new WorkflowConflict(open.state());
                 remember(actor, org, retry, open);
             }
             return new Page(label, open, facts.grantPresent(), facts.reviewerAvailable(),
@@ -169,11 +182,11 @@ class AccessRequests {
         return text == null ? null : text.replace("\r\n", "\n").replace('\r', '\n');
     }
 
-    private Open open(Target target) {
+    private Open open(Target target, boolean workflow) {
         return db.query("""
                 SELECT id, state FROM access_requests WHERE issuer = ? AND org_id = ? AND env_id = ?
-                AND requester_id = ? AND state IN ('Pending', 'Approved') FOR SHARE
-                """, rs -> rs.next() ? new Open(rs.getObject(1, UUID.class), rs.getString(2)) : null,
+                AND requester_id = ? AND state IN ('Pending', 'Approved')
+                """ + (workflow ? "FOR UPDATE" : "FOR SHARE"), rs -> rs.next() ? new Open(rs.getObject(1, UUID.class), rs.getString(2)) : null,
                 target.issuer(), target.org(), target.env(), target.requester());
     }
 
@@ -186,7 +199,7 @@ class AccessRequests {
                 """, id, target.issuer(), target.org(), target.env(), target.requester(), label, trimNote(reason));
         if (added == 0) {
             // A new statement sees the concurrent winner after its transaction commits.
-            return open(target);
+            return open(target, workflow);
         }
         db.update("""
                 INSERT INTO request_history (request_id, state, actor_id, recorded_at, client_source)
