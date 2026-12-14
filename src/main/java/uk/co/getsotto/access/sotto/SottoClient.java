@@ -1,6 +1,5 @@
 package uk.co.getsotto.access.sotto;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -50,7 +49,7 @@ public final class SottoClient {
     JsonNode workflowIntrospect(String token) throws Failure {
         var request = signedRequest(base.resolve(WORKFLOW_INTROSPECT_PATH),
                 json.writeValueAsBytes(Map.of("token", token)));
-        return decode(sendWithBodyDeadline(request), JsonNode.class);
+        return exchange(request, JsonNode.class);
     }
 
     <T> T scopedGet(OrganisationCredential credential, String route, Class<T> type) throws Failure {
@@ -109,18 +108,7 @@ public final class SottoClient {
     }
 
     private <T> T exchange(HttpRequest request, Class<T> type) throws Failure {
-        HttpResponse<byte[]> response;
-        try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-        } catch (HttpTimeoutException timeout) {
-            throw new Failure(Kind.TIMEOUT, 0, null);
-        } catch (IOException unavailable) {
-            throw new Failure(Kind.UNAVAILABLE, 0, null);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new Failure(Kind.INTERRUPTED, 0, null);
-        }
-        return decode(response, type);
+        return decode(sendWithBodyDeadline(request), type);
     }
 
     private <T> T decode(HttpResponse<byte[]> response, Class<T> type) throws Failure {
