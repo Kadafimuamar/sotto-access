@@ -542,6 +542,95 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
+    void workflowRetriesReturnCommittedResultsAndExpireWithTheRequest() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        var role = authorise(reviewer, ConnectionApi.Role.ADMIN);
+        var submissionKey = UUID.randomUUID();
+        var decisionKey = UUID.randomUUID();
+        var pending = requests.workflowSubmit(actor, org, "env", submissionKey, "handover\r\ncontext");
+        assertThat(pending.state()).isEqualTo("Pending");
+        assertThat(requests.workflowSubmit(actor, org, "env", submissionKey, "handover\ncontext")).isEqualTo(pending);
+        assertThatThrownBy(() -> requests.workflowSubmit(actor, org, "env", submissionKey, "changed"))
+                .isInstanceOf(AccessRequests.WorkflowConflict.class);
+        var decision = requests.workflowAct(reviewer, pending.id(), decisionKey, DECLINE, "Pending", "try again");
+        assertThat(decision.state()).isEqualTo("Declined");
+        assertThat(requests.workflowAct(reviewer, pending.id(), decisionKey, DECLINE, "Pending", "try again")).isEqualTo(decision);
+        assertThat(requests.workflowSubmit(actor, org, "env", submissionKey, "handover\r\ncontext")).isEqualTo(pending);
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, pending.id(), decisionKey, DECLINE, "Pending", "changed"))
+                .isInstanceOf(AccessRequests.WorkflowConflict.class);
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, pending.id(), UUID.randomUUID(), APPROVE, "Pending", null))
+                .isInstanceOfSatisfying(AccessRequests.WorkflowConflict.class,
+                        fault -> assertThat(fault.state()).isEqualTo("Declined"));
+        assertThat(db.queryForList("""
+                SELECT actor_id || ':' || client_source FROM request_history WHERE request_id = ? ORDER BY id
+                """, String.class, pending.id())).containsExactly("alice:workflow_api", "reviewer:workflow_api");
+        when(role.role()).thenReturn(ConnectionApi.Role.MEMBER);
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, pending.id(), decisionKey, DECLINE, "Pending", "try again"))
+                .isInstanceOf(AccessRequests.Missing.class);
+
+        db.update("DELETE FROM access_requests WHERE id = ?", pending.id());
+        assertThat(db.queryForObject("SELECT count(*) FROM workflow_action_retries WHERE request_id = ?",
+                Integer.class, pending.id())).isZero();
+        assertThat(requests.workflowSubmit(actor, org, "env", submissionKey, "handover\ncontext").id())
+                .isNotEqualTo(pending.id());
+    }
+
+    @Test
+    void exportOnlyEligibilityPermitsOwnWithdrawalAndDeniesSubmissionAndReview() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        UUID id = requests.submit(actor, org, "env", null).open().id();
+        when(connections.cloudPolicyEnabled()).thenReturn(true);
+        var export = new ConnectionApi.Eligibility(false, false, true, true);
+        when(connections.eligibility(eq(org), any(), eq(attempt))).thenReturn(export);
+        assertThatThrownBy(() -> requests.workflowSubmit(actor, org, "env", UUID.randomUUID(), null))
+                .isInstanceOf(AccessRequests.EligibilityDenied.class);
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, id, UUID.randomUUID(), APPROVE, "Pending", null))
+                .isInstanceOf(AccessRequests.EligibilityDenied.class);
+        assertThat(requests.workflowAct(actor, id, UUID.randomUUID(), WITHDRAW, "Pending", null).state())
+                .isEqualTo("Withdrawn");
+    }
+
+    @Test
+    void workflowApprovalRacesBrowserWithdrawalWithoutOverwritingIt() throws Exception {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        UUID id = requests.submit(actor, org, "env", null).open().id();
+        var outcomes = race(id, () -> {
+            try {
+                requests.workflowAct(reviewer, id, UUID.randomUUID(), APPROVE, "Pending", null);
+                return true;
+            } catch (AccessRequests.WorkflowConflict stale) {
+                assertThat(stale.state()).isEqualTo("Withdrawn");
+                return false;
+            }
+        }, () -> requests.act(actor, id, WITHDRAW, null));
+        assertThat(outcomes.getLast()).isTrue();
+        var detail = requests.detail(actor, id);
+        assertThat(detail.request().state()).isEqualTo("Withdrawn");
+        assertThat(detail.history()).extracting(AccessRequests.Event::state).containsOnlyOnce("Withdrawn");
+    }
+
+    @Test
+    void reconciliationObservesAnApprovalCommittedWhileItChecksTheGrant() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        UUID id = requests.submit(actor, org, "env", null).open().id();
+        UUID key = UUID.randomUUID();
+        when(connections.checkGrant(org, "env", "alice")).thenAnswer(call -> {
+            assertThat(requests.workflowAct(reviewer, id, key, APPROVE, "Pending", null).state()).isEqualTo("Approved");
+            return new GrantCheck(attempt, GRANTED);
+        });
+        worker(Instant.now().plusSeconds(10)).checkDue();
+        assertThat(requests.detail(actor, id).history()).extracting(AccessRequests.Event::state)
+                .containsExactly("Pending", "Approved", "Fulfilled");
+        assertThat(requests.workflowAct(reviewer, id, key, APPROVE, "Pending", null).state()).isEqualTo("Approved");
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, id, UUID.randomUUID(), APPROVE, "Pending", null))
+                .isInstanceOfSatisfying(AccessRequests.WorkflowConflict.class,
+                        fault -> assertThat(fault.state()).isEqualTo("Fulfilled"));
+    }
+
+    @Test
     void onlyAnotherReviewerCanDecideAndOnlyTheRequesterCanWithdraw() throws Exception {
         UUID id = requests.submit(actor, org, "env", "deploy").open().id();
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
