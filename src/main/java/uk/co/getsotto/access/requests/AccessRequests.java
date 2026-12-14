@@ -117,15 +117,26 @@ class AccessRequests {
         if (!validShortText(reason)) throw new WorkflowInvalid();
         reason = trimNote(reason);
         Retry retry = retry(key, "submit", env, reason);
+        Open prior = replaySubmission(actor, org, retry);
+        if (prior != null) return prior;
+        try {
+            return intake(actor, org, env, true, reason, retry).open();
+        } catch (Missing missing) {
+            // A matching submission can commit before unpublication wins the publication lock.
+            Open committed = replaySubmission(actor, org, retry);
+            if (committed != null) return committed;
+            throw missing;
+        }
+    }
+
+    private Open replaySubmission(SottoIdentity actor, String org, Retry retry) {
         var member = connections.requireMember(org, actor);
         var policy = eligibility(actor, org, member.activeAttempt());
         requireEligibility(policy.readHistory() && policy.submit());
-        Open prior = transaction.execute(tx -> {
+        return transaction.execute(tx -> {
             connections.lockActive(member);
             return replay(actor, org, retry);
         });
-        if (prior != null) return prior;
-        return intake(actor, org, env, true, reason, retry).open();
     }
 
     private Page intake(SottoIdentity actor, String org, String env, boolean submit, String reason, Retry retry) {

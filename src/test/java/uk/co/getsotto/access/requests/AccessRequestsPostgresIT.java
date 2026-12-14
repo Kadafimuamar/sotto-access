@@ -592,6 +592,22 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
+    void rechecksForAReceiptCommittedBeforeThePublicationCheckFails() throws Exception {
+        UUID key = UUID.randomUUID();
+        var result = new java.util.concurrent.atomic.AtomicReference<AccessRequests.Open>();
+        var ready = new OrganisationConnections.ReadinessCheck(attempt,
+                Optional.of(new ConnectionApi.Readiness(true, false, true)));
+        when(connections.readiness(org, actor, "env")).thenAnswer(call -> {
+            doReturn(ready).when(connections).readiness(org, actor, "env");
+            result.set(requests.workflowSubmit(actor, org, "env", key, null));
+            db.update("UPDATE environment_publications SET published=false WHERE issuer=? AND org_id=?",
+                    actor.issuer(), org);
+            return ready;
+        });
+        assertThat(requests.workflowSubmit(actor, org, "env", key, null)).isEqualTo(result.get());
+    }
+
+    @Test
     void freshSubmissionKeysCannotGrowReceiptsWithoutBound() {
         UUID firstKey = UUID.randomUUID();
         var original = requests.workflowSubmit(actor, org, "env", firstKey, null);
