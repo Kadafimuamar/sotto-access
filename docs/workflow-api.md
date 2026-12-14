@@ -11,7 +11,7 @@ Send the opaque Sotto delegation in the Authorization header. Each request check
 | `403 forbidden` | Current membership, role, connection or history eligibility is unavailable to this person. |
 | `404 not_found` | This request is missing or hidden from the caller. |
 | `404 unsupported_version` | The requested workflow API version is unavailable. |
-| `503 unavailable` | Access could not obtain a current upstream or database decision. The client can retry. |
+| `503 unavailable` | Access could not obtain a current upstream or database decision, or the per-instance limit of eight concurrent workflow reads was reached. The client can retry. |
 
 ## Pagination and compatibility
 

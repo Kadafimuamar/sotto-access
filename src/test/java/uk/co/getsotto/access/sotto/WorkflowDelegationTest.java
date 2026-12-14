@@ -12,14 +12,12 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -170,31 +168,6 @@ class WorkflowDelegationTest {
             }
         } finally {
             server.stop(0);
-        }
-    }
-
-    @Test
-    void rejectsTheNinthIntrospectionAndReusesReleasedCapacity() throws Exception {
-        var entered = new CountDownLatch(8);
-        var pending = new CompletableFuture<HttpResponse<byte[]>>();
-        var response = reply(200, activeClaims());
-        when(http.<byte[]>sendAsync(any(), any())).thenAnswer(call -> {
-            entered.countDown();
-            return pending;
-        });
-        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var attempts = new ArrayList<Future<SottoIdentity>>();
-            try {
-                for (int i = 0; i < 8; i++) attempts.add(executor.submit(() -> delegation.authenticate(TOKEN)));
-                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
-                assertThatThrownBy(() -> executor.submit(() -> delegation.authenticate(TOKEN)).get(1, TimeUnit.SECONDS))
-                        .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(WorkflowDelegation.Unavailable.class);
-                verify(http, times(8)).sendAsync(any(), any());
-            } finally {
-                pending.complete(response);
-            }
-            for (var attempt : attempts) assertThat(attempt.get(5, TimeUnit.SECONDS).userId()).isEqualTo("alice");
-            assertThat(delegation.authenticate(TOKEN).userId()).isEqualTo("alice");
         }
     }
 

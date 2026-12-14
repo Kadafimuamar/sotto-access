@@ -1,7 +1,13 @@
 package uk.co.getsotto.access.requests;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
@@ -13,6 +19,7 @@ import uk.co.getsotto.access.identity.SottoIdentity;
 import uk.co.getsotto.access.organisations.WorkflowCursors;
 import uk.co.getsotto.access.sotto.WorkflowDelegation;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -30,7 +37,7 @@ class WorkflowReadControllerTest {
     void configure() {
         when(delegation.authenticate(TOKEN)).thenReturn(actor);
         mvc = MockMvcBuilders.standaloneSetup(new WorkflowReadController(delegation, mock(WorkflowCursors.class),
-                requests, mock(EnvironmentCatalogue.class))).build();
+                requests, mock(EnvironmentCatalogue.class))).addFilters(new WorkflowReadBudget()).build();
     }
 
     @Test
@@ -60,6 +67,40 @@ class WorkflowReadControllerTest {
                 .andExpect(status().isUnauthorized());
         verify(delegation).authenticate(TOKEN);
         verifyNoMoreInteractions(delegation);
+    }
+
+    @Test
+    void limitsReadsWhileAuthorisedDatabaseWorkIsStillRunning() throws Exception {
+        var path = API + "/orgs/team/my-requests";
+        var started = new CountDownLatch(8);
+        var release = new CountDownLatch(1);
+        var reads = new AtomicInteger();
+        when(requests.workflowOwnRequests(actor, "team", null, false)).thenAnswer(call -> {
+            if (reads.incrementAndGet() <= 8) {
+                started.countDown();
+                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            return new AccessRequests.OwnPage(List.of(), false);
+        });
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var inProgress = new ArrayList<Future<?>>();
+            try {
+                for (int i = 0; i < 8; i++) {
+                    inProgress.add(workers.submit(() -> mvc.perform(
+                            get(path).header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN)).andExpect(status().isOk())));
+                }
+                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN))
+                        .andExpect(status().isServiceUnavailable())
+                        .andExpect(content().json("{\"error\":\"unavailable\"}"));
+                assertThat(reads).hasValue(8);
+                verify(delegation, times(8)).authenticate(TOKEN);
+            } finally {
+                release.countDown();
+            }
+            for (var work : inProgress) work.get(5, TimeUnit.SECONDS);
+        }
+        mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN)).andExpect(status().isOk());
     }
 
     @Test
