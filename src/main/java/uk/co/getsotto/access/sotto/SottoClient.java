@@ -8,10 +8,12 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 
 import com.nimbusds.jose.jwk.ECKey;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import uk.co.getsotto.access.identity.SottoRegistration;
 
@@ -19,6 +21,8 @@ import uk.co.getsotto.access.identity.SottoRegistration;
 @Component
 @ConditionalOnProperty(name = "access.sotto.enabled", havingValue = "true")
 public final class SottoClient {
+    private static final String WORKFLOW_INTROSPECT_PATH = "/integrations/access/workflow/v1/introspect";
+
     private final URI base;
     private final HttpClient http;
     private final ECKey key;
@@ -32,22 +36,26 @@ public final class SottoClient {
     }
 
     <T> T signedGet(String route, Class<T> type) throws Failure {
-        return signed(route, null, type);
+        return signed(base.resolve(checkedRoute(route)), null, type);
     }
 
     <T> T signedPost(String route, Object payload, Class<T> type) throws Failure {
-        return signed(route, json.writeValueAsBytes(payload), type);
+        return signed(base.resolve(checkedRoute(route)), json.writeValueAsBytes(payload), type);
+    }
+
+    JsonNode workflowIntrospect(String token) throws Failure {
+        return signed(base.resolve(WORKFLOW_INTROSPECT_PATH),
+                json.writeValueAsBytes(Map.of("token", token)), JsonNode.class);
     }
 
     <T> T scopedGet(OrganisationCredential credential, String route, Class<T> type) throws Failure {
-        var request = request("orgs/" + credential.orgId + "/" + checkedRoute(route))
+        var request = request(base.resolve(checkedRoute("orgs/" + credential.orgId + "/" + checkedRoute(route))))
                 .header("Authorization", "Bearer " + credential.token).GET();
         return exchange(request, type);
     }
 
-    private <T> T signed(String route, byte[] body, Class<T> type) throws Failure {
-        var request = request(route);
-        var target = request.build().uri();
+    private <T> T signed(URI target, byte[] body, Class<T> type) throws Failure {
+        var request = request(target);
         String method = body == null ? "GET" : "POST";
         if (body != null) request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
         try {
@@ -58,8 +66,8 @@ public final class SottoClient {
         return exchange(request, type);
     }
 
-    private HttpRequest.Builder request(String route) {
-        return HttpRequest.newBuilder(base.resolve(checkedRoute(route)))
+    private HttpRequest.Builder request(URI target) {
+        return HttpRequest.newBuilder(target)
                 .timeout(Duration.ofSeconds(10)).header("Accept", "application/json");
     }
 
