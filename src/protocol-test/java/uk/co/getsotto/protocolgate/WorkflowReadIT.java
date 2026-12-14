@@ -10,8 +10,12 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
@@ -187,6 +191,8 @@ class WorkflowReadIT {
                 assertThat(request(adminWeb, declined, null).statusCode()).isEqualTo(404);
                 assertThat(page(read(api, adminToken, scope + "/environments", 200), false)).hasSize(2);
 
+                assertCompletedContinuation(api, db, requesterToken, org, staging, requester, declined);
+
                 call(api, SOTTO.resolve("/auth/logout"), "POST", requester.cookie(), null, 204);
                 error(api, requesterToken, declined.getPath(), 401, "invalid_token");
                 assertThat(read(api, ordinaryToken, otherRequest.getPath(), 200).required("id").asString())
@@ -197,6 +203,49 @@ class WorkflowReadIT {
                         error(api, ordinaryToken, otherRequest.getPath(), 503, "unavailable"));
             }
         }
+    }
+
+    private static void assertCompletedContinuation(HttpClient api, JdbcTemplate db, String token,
+            String org, String environment, Owner requester, URI existing) throws Exception {
+        String issuer = FIXTURE.issuer().toString();
+        String user = requester.identity().userId();
+        var expected = new ArrayList<String>();
+        expected.add(id(existing));
+        var seeded = new ArrayList<String>();
+        for (int i = 0; i < 15; i++) {
+            UUID request = UUID.randomUUID();
+            db.update("""
+                    INSERT INTO access.access_requests (id, issuer, org_id, env_id, requester_id, label, state)
+                    VALUES (?, ?, ?, ?, ?, ?, 'Declined')
+                    """, request, issuer, org, environment, user, STAGING);
+            // Give the disposable requests the same submission time to exercise the UUID tie-break.
+            db.update("""
+                    INSERT INTO access.request_history (request_id, state, actor_id, recorded_at)
+                    VALUES (?, 'Pending', ?, TIMESTAMPTZ '2020-01-01 00:00:00+00'),
+                           (?, 'Declined', ?, TIMESTAMPTZ '2020-01-01 00:00:01+00')
+                    """, request, user, request, user);
+            seeded.add(request.toString());
+        }
+        seeded.sort(Comparator.reverseOrder());
+        expected.addAll(seeded);
+
+        String path = "/orgs/" + org + "/my-requests?state=completed";
+        var firstPage = read(api, token, path, 200);
+        var firstIds = requestIds(firstPage.required("items").values());
+        assertThat(firstIds).containsExactlyElementsOf(expected.subList(0, 12));
+        String cursor = firstPage.required("nextCursor").asString();
+        assertThat(cursor).isNotBlank();
+
+        assertThat(db.update("DELETE FROM access.access_requests WHERE id = ?", UUID.fromString(firstIds.getLast())))
+                .isEqualTo(1);
+        var remaining = page(read(api, token, path + "&cursor=" + cursor, 200), false);
+        var seen = new ArrayList<>(firstIds);
+        seen.addAll(requestIds(remaining));
+        assertThat(seen).doesNotHaveDuplicates().containsExactlyElementsOf(expected);
+    }
+
+    private static List<String> requestIds(Collection<JsonNode> items) {
+        return items.stream().map(item -> item.required("id").asString()).toList();
     }
 
     private static void seedPublication(JdbcTemplate db, String org, String environment, String label) {
