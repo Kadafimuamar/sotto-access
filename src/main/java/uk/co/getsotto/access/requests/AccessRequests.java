@@ -37,6 +37,10 @@ class AccessRequests {
     private static final String OWN_REQUEST = "r.requester_id = ?";
     private static final String OTHER_REQUEST = "r.requester_id <> ?";
     private static final String OPEN_REQUEST = "r.state IN ('Pending', 'Approved')";
+    private static final String UNEXPIRED_APPROVAL = """
+            NOT EXISTS (SELECT FROM request_history elapsed WHERE elapsed.request_id = r.id
+                        AND elapsed.state = 'Approved' AND elapsed.approved_end_at <= statement_timestamp())
+            """;
     private final OrganisationConnections connections;
     private final JdbcTemplate db;
     private final TransactionTemplate transaction;
@@ -63,7 +67,13 @@ class AccessRequests {
     record Temporary(Instant requestedEnd, Instant approvedEnd, String status, Instant recordedEnd) {}
     record Detail(Request request, List<Event> history, boolean mine, boolean needsReviewer, URI environmentUrl,
                   URI membersUrl, Eligibility eligibility, String org, String environmentId,
-                  Temporary temporary, boolean temporaryAvailable) {
+                  Temporary temporary, boolean temporaryAvailable, boolean approvalElapsed) {
+        Detail(Request request, List<Event> history, boolean mine, boolean needsReviewer, URI environmentUrl,
+               URI membersUrl, Eligibility eligibility, String org, String environmentId,
+               Temporary temporary, boolean temporaryAvailable) {
+            this(request, history, mine, needsReviewer, environmentUrl, membersUrl, eligibility, org, environmentId,
+                    temporary, temporaryAvailable, false);
+        }
         Detail(Request request, List<Event> history, boolean mine, boolean needsReviewer, URI environmentUrl,
                URI membersUrl, Eligibility eligibility, String org, String environmentId) {
             this(request, history, mine, needsReviewer, environmentUrl, membersUrl, eligibility, org, environmentId,
@@ -454,8 +464,8 @@ class AccessRequests {
                 """ + SCOPED_REQUESTS + """
                 JOIN LATERAL (SELECT recorded_at FROM request_history WHERE request_id = r.id ORDER BY id LIMIT 1) submission ON true
                 WHERE
-                """ + ORGANISATION_SCOPE + " AND r.state = ? AND " + OTHER_REQUEST + "\n" + """
-                """ + seek(after, ">") + """
+                """ + ORGANISATION_SCOPE + " AND r.state = ? AND " + OTHER_REQUEST
+                + " AND " + UNEXPIRED_APPROVAL + seek(after, ">") + """
                 ORDER BY submission.recorded_at, r.id LIMIT ? OFFSET ?
                 """;
         var rows = readPage(member, workflow, () -> db.query(sql, (rs, i) -> {
@@ -552,7 +562,7 @@ class AccessRequests {
         return db.queryForObject("""
                 SELECT count(*) FILTER (WHERE r.state = 'Pending'), count(*) FILTER (WHERE r.state = 'Approved')
                 """ + SCOPED_REQUESTS + "WHERE " + ORGANISATION_SCOPE + " AND " + relationship
-                + " AND " + OPEN_REQUEST + "\n" + """
+                + " AND " + OPEN_REQUEST + " AND " + UNEXPIRED_APPROVAL + """
                 AND EXISTS (SELECT 1 FROM request_history WHERE request_id = r.id)
                 """, (rs, i) -> new Outstanding(rs.getLong(1), rs.getLong(2)),
                 member.issuer(), member.org(), member.activeAttempt(), user);
@@ -612,9 +622,11 @@ class AccessRequests {
                 if (status == null && request.state().equals("Access already granted")) status = "granted_without_approval";
                 return new Temporary(ref.requestedEnd(), approved, status, instant(rs.getTimestamp(3)));
             }, id);
+            boolean approvalElapsed = request.state().equals("Approved") && temporary != null && temporary.approvedEnd() != null
+                    && !temporary.approvedEnd().isAfter(databaseNow().toInstant());
             return new Detail(request, history, mine, viewer.needsReviewer() && request.state().equals("Pending"),
                     organisation.resolve("environments/" + ref.env()), organisation.resolve("members"), policy, ref.org(),
-                    ref.env(), temporary, temporaryAvailable);
+                    ref.env(), temporary, temporaryAvailable, approvalElapsed);
         });
     }
 }

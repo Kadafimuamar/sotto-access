@@ -217,6 +217,38 @@ class AccessRequestsPostgresIT {
         assertThat(refreshed.inbox(reviewer, org, 1).grantDigest()).isNull();
     }
 
+    @Test
+    void elapsedTemporaryApprovalIsRemovedFromGrantWorkAndReminders() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var notifications = reminders(now, true);
+        notifications.setEnabled(reviewer, org, true);
+        var expired = UUID.randomUUID();
+        var approvedAt = java.sql.Timestamp.from(now.minus(Duration.ofDays(2)));
+        var end = java.sql.Timestamp.from(now.minus(Duration.ofHours(1)));
+        var permanent = datedRequest("Approved", approvedAt.toInstant());
+        db.update("""
+                INSERT INTO access_requests (id, issuer, org_id, env_id, requester_id, label, state, requested_end_at)
+                VALUES (?, ?, ?, 'env', ?, 'Temporary', 'Approved', ?)
+                """, expired, actor.issuer(), org, actor.userId(), end);
+        db.update("""
+                INSERT INTO request_history (request_id, state, actor_id, recorded_at, approved_end_at)
+                VALUES (?, 'Pending', ?, ?, NULL), (?, 'Approved', ?, ?, ?)
+                """, expired, actor.userId(), approvedAt, expired, reviewer.userId(), approvedAt, end);
+        db.update("UPDATE access_requests SET grant_absent_attempt = ?, next_check_at = ? WHERE id IN (?, ?)",
+                attempt, java.sql.Timestamp.from(now.plusSeconds(60)), permanent, expired);
+
+        assertThat(requests.awaitingGrant(reviewer, org, 1).entries()).extracting(AccessRequests.QueueEntry::id)
+                .containsExactly(permanent);
+        assertThat(requests.workflowQueue(reviewer, org, null, true).entries()).extracting(AccessRequests.QueueEntry::id)
+                .containsExactly(permanent);
+        assertThat(requests.dashboard(reviewer, org).review().awaitingGrant()).isOne();
+        assertThat(notifications.inbox(reviewer, org, 1).grantDigest().count()).isOne();
+        assertThat(requests.detail(actor, expired).approvalElapsed()).isTrue();
+        assertThat(requests.detail(actor, expired).temporary().approvedEnd()).isEqualTo(end.toInstant());
+    }
+
     private RequestNotifications reminders(Instant now, boolean enabled) {
         return new RequestNotifications(connections, db, tx, Clock.fixed(now, ZoneOffset.UTC), enabled, Duration.ofHours(24));
     }

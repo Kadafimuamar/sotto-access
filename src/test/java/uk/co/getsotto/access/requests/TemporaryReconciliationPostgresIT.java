@@ -11,6 +11,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -114,6 +116,107 @@ class TemporaryReconciliationPostgresIT {
         assertObservation("Approved", "unavailable", null, null);
         assertThat(db.queryForList("SELECT state FROM request_history WHERE request_id = ? ORDER BY id", String.class, request))
                 .containsExactly("Approved");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = DeadlineStatus.class, names = {"PERMANENT", "SCHEDULED", "OVERDUE"})
+    void closesAnElapsedApprovalWhenTheCurrentGrantDoesNotMatch(DeadlineStatus status) {
+        Instant recordedEnd = status == PERMANENT ? null : END.minusSeconds(1);
+        when(connections.checkGrantDeadline("org", "dev", "alice", null)).thenReturn(check(status, 42L, recordedEnd));
+        String observedStatus = switch (status) {
+            case PERMANENT -> "permanent";
+            case OVERDUE -> "overdue_mismatch";
+            default -> "mismatch";
+        };
+
+        reconcile(599);
+        assertObservation("Approved", observedStatus, null, recordedEnd);
+        reconcile(659);
+        assertObservation("Closed", observedStatus, null, recordedEnd);
+        assertElapsedClosure();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = DeadlineStatus.class, names = {"SCHEDULED", "OVERDUE"})
+    void fulfilsAnExactMatchEvenWhenFirstObservedAfterTheApprovedEnd(DeadlineStatus status) {
+        when(connections.checkGrantDeadline("org", "dev", "alice", null)).thenReturn(check(status, 42L, END));
+
+        reconcile(601);
+
+        assertObservation("Fulfilled", status == SCHEDULED ? "scheduled" : "overdue", 42L, END);
+    }
+
+    @Test
+    void closesAtTheApprovedEndOnlyAfterGrantStatusConfirmsAbsence() {
+        when(connections.checkGrantDeadline("org", "dev", "alice", null)).thenReturn(check(REMOVED, 41L, END));
+        when(connections.checkGrant("org", "dev", "alice"))
+                .thenReturn(new GrantCheck(attempt, GrantStatus.ABSENT));
+
+        reconcile(540);
+        assertObservation("Approved", "unavailable", null, null);
+        reconcile(600);
+        assertObservation("Closed", "unavailable", null, null);
+        assertElapsedClosure();
+        assertThat(db.queryForObject("SELECT grant_absent_attempt FROM access_requests WHERE id = ?", UUID.class, request))
+                .isNull();
+    }
+
+    @Test
+    void aLookupCrossingTheApprovedEndDoesNotCloseUntilTheNextScan() {
+        Instant recordedEnd = END.minusSeconds(2);
+        when(connections.checkGrantDeadline("org", "dev", "alice", null))
+                .thenReturn(check(OVERDUE, 42L, recordedEnd));
+        Clock clock = mock(Clock.class);
+        when(clock.instant()).thenReturn(END.minusSeconds(1), END.plusSeconds(1));
+
+        new RequestReconciliation(db, connections, clock, issuer, Duration.ofMinutes(1)).checkDue();
+
+        assertObservation("Approved", "overdue_mismatch", null, recordedEnd);
+        Instant nextScan = END.plusSeconds(59);
+        Instant responseAt = nextScan.plusSeconds(2);
+        when(clock.instant()).thenReturn(nextScan, responseAt);
+
+        new RequestReconciliation(db, connections, clock, issuer, Duration.ofMinutes(1)).checkDue();
+
+        assertObservation("Closed", "overdue_mismatch", null, recordedEnd);
+        assertElapsedClosure();
+        assertThat(db.queryForObject("""
+                SELECT recorded_at FROM request_history WHERE request_id = ? AND state = 'Closed'
+                """, Timestamp.class, request)).isEqualTo(Timestamp.from(responseAt));
+    }
+
+    @Test
+    void leavesAnElapsedApprovalOpenUntilTheConnectionSuppliesAuthoritativeEvidence() {
+        when(connections.checkGrantDeadline("org", "dev", "alice", null))
+                .thenThrow(new OrganisationConnections.MetadataUnavailable())
+                .thenReturn(new DeadlineCheck(attempt, new DeadlineObservation(UNAVAILABLE, null)));
+        when(connections.checkGrant("org", "dev", "alice"))
+                .thenThrow(new OrganisationConnections.MetadataUnavailable())
+                .thenReturn(new GrantCheck(attempt, GrantStatus.GRANTED))
+                .thenReturn(new GrantCheck(UUID.randomUUID(), GrantStatus.ABSENT));
+
+        reconcile(600);
+        assertObservation("Approved", null, null, null);
+        reconcile(660);
+        assertObservation("Approved", "unavailable", null, null);
+        reconcile(720);
+        assertObservation("Approved", "unavailable", null, null);
+        reconcile(780);
+        assertObservation("Approved", "unavailable", null, null);
+        assertThat(db.queryForList("SELECT state FROM request_history WHERE request_id = ? ORDER BY id", String.class, request))
+                .containsExactly("Approved");
+    }
+
+    private void assertElapsedClosure() {
+        var history = db.queryForList("""
+                SELECT state, approved_end_at, closure_reason FROM request_history WHERE request_id = ? ORDER BY id
+                """, request);
+        assertThat(history).hasSize(2);
+        assertThat(history.getFirst().get("state")).isEqualTo("Approved");
+        assertThat(history.getFirst().get("approved_end_at")).isEqualTo(Timestamp.from(END));
+        assertThat(history.getLast().get("state")).isEqualTo("Closed");
+        assertThat(history.getLast().get("closure_reason"))
+                .isEqualTo("The approved temporary access period ended without a matching grant.");
     }
 
     @Test

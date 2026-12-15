@@ -102,7 +102,8 @@
            th:href="@{${navigation.path('/orgs/{org}/environments/{env}', detail.org, detail.environmentId)}}">Open published environment</a>
         <a th:href="@{${navigation.path('/orgs/{org}/environments', detail.org)}}">Requestable environments</a>
     </p>
-    <section th:if="${detail.request.state == 'Approved'}">
+    <p th:if="${detail.approvalElapsed()}">The approved period has ended. Access is checking whether Sotto issued a matching grant.</p>
+    <section th:if="${detail.request.state == 'Approved' and !detail.approvalElapsed()}">
         <h2>Awaiting grant in Sotto</h2>
         <p>An organisation admin or owner with the environment key can share it with the requester in Sotto.</p>
         <p th:if="${temporary != null and temporary.approvedEnd != null}">

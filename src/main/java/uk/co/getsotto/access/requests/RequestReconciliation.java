@@ -26,6 +26,7 @@ class RequestReconciliation {
     private static final Logger LOG = LoggerFactory.getLogger(RequestReconciliation.class);
     private static final int BATCH_SIZE = 16;
     private static final int OPEN_REQUEST_SLOTS = 12;
+    private static final String ELAPSED_APPROVAL_REASON = "The approved temporary access period ended without a matching grant.";
     private final JdbcTemplate db;
     private final OrganisationConnections connections;
     private final Clock clock;
@@ -42,8 +43,12 @@ class RequestReconciliation {
         this.interval = interval;
     }
 
-    private record Claim(UUID id, String org, String env, String requester, Instant due, Timestamp nextCheck,
-                         boolean approved, Instant approvedEnd, Long trackedGeneration) {}
+    private record Claim(UUID id, String org, String env, String requester, Instant due, Timestamp nextCheck, Instant cutoff,
+                         boolean approved, Instant approvedEnd, Long trackedGeneration) {
+        boolean approvalElapsed() {
+            return approved && approvedEnd != null && !approvedEnd.isAfter(cutoff);
+        }
+    }
 
     @Scheduled(fixedDelay = 5000, initialDelay = 5000)
     void checkDue() {
@@ -102,7 +107,7 @@ class RequestReconciliation {
                     if (!rs.next()) return null;
                     Timestamp approvedEnd = rs.getTimestamp(9);
                     return new Claim(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getString(4),
-                            rs.getTimestamp(5).toInstant(), rs.getTimestamp(6), "Approved".equals(rs.getString(7)),
+                            rs.getTimestamp(5).toInstant(), rs.getTimestamp(6), cutoff, "Approved".equals(rs.getString(7)),
                             approvedEnd == null ? null : approvedEnd.toInstant(), rs.getObject(8, Long.class));
                 }, issuer, Timestamp.from(cutoff), Timestamp.from(cutoff.plus(interval)));
     }
@@ -132,6 +137,9 @@ class RequestReconciliation {
                 ? (status == DeadlineStatus.OVERDUE ? "overdue_mismatch" : "mismatch")
                 : status.name().toLowerCase(Locale.ROOT);
         Timestamp recordedEnd = status == DeadlineStatus.UNAVAILABLE ? null : timestamp(observation.deadlineAt());
+        Instant checkedAt = clock.instant();
+        boolean close = claim.approvalElapsed()
+                && (status == DeadlineStatus.PERMANENT || temporaryGrant && !exact);
         db.update("""
                 WITH active AS (
                     SELECT 1 FROM available_organisation_connections
@@ -141,18 +149,18 @@ class RequestReconciliation {
                     SET observed_deadline_status = ?,
                         recorded_end_at = CAST(? AS timestamptz),
                         tracked_grant_generation = CASE WHEN ? THEN CAST(? AS bigint) ELSE tracked_grant_generation END,
-                        state = CASE WHEN ? THEN 'Fulfilled' ELSE state END
+                        state = CASE WHEN ? THEN 'Fulfilled' WHEN ? THEN 'Closed' ELSE state END
                     WHERE id = ? AND next_check_at = ? AND state = ?
                         AND tracked_grant_generation IS NOT DISTINCT FROM CAST(? AS bigint)
                         AND EXISTS (SELECT FROM active)
                     RETURNING id, state
                 )
-                INSERT INTO request_history (request_id, state, recorded_at)
-                SELECT id, state, ? FROM changed WHERE ?
+                INSERT INTO request_history (request_id, state, recorded_at, closure_reason)
+                SELECT id, state, ?, ? FROM changed WHERE ?
                 """, issuer, claim.org(), check.activeAttempt(), observedStatus,
                 recordedEnd, matches, observation.generation(),
-                matches, claim.id(), claim.nextCheck(), claim.approved() ? "Approved" : "Fulfilled",
-                claim.trackedGeneration(), Timestamp.from(clock.instant()), matches);
+                matches, close, claim.id(), claim.nextCheck(), claim.approved() ? "Approved" : "Fulfilled",
+                claim.trackedGeneration(), Timestamp.from(checkedAt), close ? ELAPSED_APPROVAL_REASON : null, matches || close);
     }
 
     private static Timestamp timestamp(Instant instant) {
@@ -160,14 +168,22 @@ class RequestReconciliation {
     }
 
     private void recordMissingGrant(Claim claim, GrantCheck check) {
+        Instant checkedAt = clock.instant();
+        boolean close = claim.approvalElapsed();
         db.update("""
                 WITH active AS (
                     SELECT 1 FROM available_organisation_connections
                     WHERE issuer = ? AND org_id = ? AND active_attempt = ? FOR SHARE
+                ), changed AS (
+                    UPDATE access_requests
+                    SET grant_absent_attempt = ?, state = CASE WHEN ? THEN 'Closed' ELSE state END
+                    WHERE id = ? AND next_check_at = ? AND state = 'Approved' AND EXISTS (SELECT FROM active)
+                    RETURNING id, state
                 )
-                UPDATE access_requests SET grant_absent_attempt = ?
-                WHERE id = ? AND next_check_at = ? AND state = 'Approved' AND EXISTS (SELECT FROM active)
-                """, issuer, claim.org(), check.activeAttempt(), check.activeAttempt(), claim.id(), claim.nextCheck());
+                INSERT INTO request_history (request_id, state, recorded_at, closure_reason)
+                SELECT id, state, ?, ? FROM changed WHERE state = 'Closed'
+                """, issuer, claim.org(), check.activeAttempt(), close ? null : check.activeAttempt(), close,
+                claim.id(), claim.nextCheck(), Timestamp.from(checkedAt), ELAPSED_APPROVAL_REASON);
     }
 
     private void record(Claim claim, GrantCheck check) {
