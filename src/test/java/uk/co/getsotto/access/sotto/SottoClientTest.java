@@ -85,7 +85,7 @@ class SottoClientTest {
         verify(http).sendAsync(request.capture(), any());
         assertThat(request.getValue().uri().getPath())
                 .isEqualTo("/integrations/access/v1/orgs/team-1/environments/dev/members/alice/grant-deadline-status");
-        assertThat(request.getValue().uri().getQuery()).isEqualTo("grant_generation=42");
+        assertThat(request.getValue().uri().getQuery()).isEqualTo("include_deadline=true&grant_generation=42");
         assertThat(request.getValue().headers().firstValue("Authorization")).contains("Bearer sac_test");
     }
 

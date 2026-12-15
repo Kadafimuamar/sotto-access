@@ -105,8 +105,9 @@ public class ConnectionApi {
         if (!identifier(environment) || !identifier(user) || (trackedGeneration != null && trackedGeneration <= 0))
             throw new IllegalArgumentException("Invalid grant deadline target");
         var credential = new SottoClient.OrganisationCredential(org, token);
-        String route = "environments/" + environment + "/members/" + user + "/grant-deadline-status";
-        if (trackedGeneration != null) route += "?grant_generation=" + trackedGeneration;
+        String route = "environments/" + environment + "/members/" + user
+                + "/grant-deadline-status?include_deadline=true";
+        if (trackedGeneration != null) route += "&grant_generation=" + trackedGeneration;
         JsonNode data;
         try {
             data = client.scopedGet(credential, route, JsonNode.class);
@@ -128,8 +129,8 @@ public class ConnectionApi {
         var generation = data.path("grant_generation");
         boolean supported = data.has("deadline_at");
         Instant deadline = readDeadline(data.path("deadline_at"));
-        if (supported && ((status == DeadlineStatus.SCHEDULED || status == DeadlineStatus.OVERDUE) && deadline == null
-                || status == DeadlineStatus.PERMANENT && deadline != null)) throw invalid();
+        boolean dated = status == DeadlineStatus.SCHEDULED || status == DeadlineStatus.OVERDUE || status == DeadlineStatus.REMOVED;
+        if (supported && dated != (deadline != null)) throw invalid();
         if (generation.isNull() && status == DeadlineStatus.UNAVAILABLE && deadline == null)
             return new DeadlineObservation(status, null, null, supported);
         long value = generation.asLong(-1);
