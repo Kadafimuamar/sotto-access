@@ -1,5 +1,6 @@
 package uk.co.getsotto.access.requests;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
@@ -54,7 +55,8 @@ class WorkflowReadController {
     record Reviews(List<Review> items, String nextCursor, boolean reviewAllowed) {}
     record Transition(String state, String actor, Instant at, String closureReason, String declineNote) {}
     record History(UUID id, String organisation, String environment, String label, String requester, String reason,
-                   String state, List<Transition> events) {}
+                   String state, List<Transition> events,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) AccessRequests.Temporary temporaryAccess) {}
     private record Scope(SottoIdentity actor, String org, String collection) {}
     private static final class UnsupportedVersion extends RuntimeException {}
     private static final class InvalidInput extends RuntimeException {}
@@ -114,7 +116,7 @@ class WorkflowReadController {
         var events = detail.history().stream().map(event ->
                 new Transition(event.state(), event.actor(), event.at(), event.closureReason(), event.declineNote())).toList();
         return new History(requestId, detail.org(), detail.environmentId(), record.label(), record.requester(),
-                record.reason(), record.state(), events);
+                record.reason(), record.state(), events, detail.temporary());
     }
 
     private Scope scope(String version, String org, String collection, HttpServletRequest request) {

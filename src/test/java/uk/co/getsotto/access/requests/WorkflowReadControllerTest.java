@@ -1,5 +1,6 @@
 package uk.co.getsotto.access.requests;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -23,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class WorkflowReadControllerTest {
@@ -53,6 +55,22 @@ class WorkflowReadControllerTest {
                 .andExpect(status().isNotFound());
         verify(requests).detail(actor, id);
         verifyNoMoreInteractions(requests);
+    }
+
+    @Test
+    void historyExposesTemporaryStatusWithoutChangingPermanentHistory() throws Exception {
+        UUID id = UUID.randomUUID();
+        var request = new AccessRequests.Request("Development", "viewer", null, "Fulfilled");
+        var end = Instant.parse("2099-12-01T10:00:00Z");
+        when(requests.detail(actor, id)).thenReturn(
+                new AccessRequests.Detail(request, List.of(), true, false, null, null, null, "team", "env"),
+                new AccessRequests.Detail(request, List.of(), true, false, null, null, null, "team", "env",
+                        new AccessRequests.Temporary(end.plusSeconds(60), end, "overdue", end), false));
+        var lookup = get(API + "/requests/" + id).header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN);
+        mvc.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.temporaryAccess").doesNotHaveJsonPath());
+        mvc.perform(lookup).andExpect(status().isOk())
+                .andExpect(jsonPath("$.temporaryAccess.status").value("overdue"))
+                .andExpect(jsonPath("$.temporaryAccess.recordedEnd").exists());
     }
 
     @Test

@@ -311,6 +311,17 @@ components:
         requester: { type: string }
         reason: { type: [string, 'null'] }
         state: { type: string }
+        temporaryAccess:
+          description: The request decision and the latest separate grant observation, when temporary access was requested.
+          type: object
+          required: [requestedEnd, approvedEnd, status, recordedEnd]
+          properties:
+            requestedEnd: { type: string, format: date-time }
+            approvedEnd: { type: [string, 'null'], format: date-time }
+            status:
+              type: [string, 'null']
+              enum: [null, awaiting_grant, permanent, scheduled, overdue, overdue_mismatch, mismatch, removed, unavailable, granted_without_approval]
+            recordedEnd: { type: [string, 'null'], format: date-time }
         events:
           type: array
           items:
