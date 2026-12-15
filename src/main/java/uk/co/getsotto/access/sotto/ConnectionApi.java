@@ -89,6 +89,34 @@ public class ConnectionApi {
         return granted ? GrantStatus.GRANTED : GrantStatus.ABSENT;
     }
 
+    public enum DeadlineStatus { PERMANENT, SCHEDULED, OVERDUE, REMOVED, UNAVAILABLE }
+
+    public record DeadlineObservation(DeadlineStatus status, Long generation) {}
+
+    public DeadlineObservation grantDeadlineStatus(String org, String token, String environment, String user,
+                                                    Long trackedGeneration) throws SottoClient.Failure {
+        if (!identifier(environment) || !identifier(user) || (trackedGeneration != null && trackedGeneration <= 0))
+            throw new IllegalArgumentException("Invalid grant deadline target");
+        var credential = new SottoClient.OrganisationCredential(org, token);
+        String route = "environments/" + environment + "/members/" + user + "/grant-deadline-status";
+        if (trackedGeneration != null) route += "?grant_generation=" + trackedGeneration;
+        var data = client.scopedGet(credential, route, JsonNode.class);
+        var status = switch (data.path("status").asString("")) {
+            case "permanent" -> DeadlineStatus.PERMANENT;
+            case "scheduled" -> DeadlineStatus.SCHEDULED;
+            case "overdue" -> DeadlineStatus.OVERDUE;
+            case "removed" -> DeadlineStatus.REMOVED;
+            case "unavailable" -> DeadlineStatus.UNAVAILABLE;
+            default -> throw invalid();
+        };
+        var generation = data.path("grant_generation");
+        if (generation.isNull() && status == DeadlineStatus.UNAVAILABLE) return new DeadlineObservation(status, null);
+        long value = generation.asLong(-1);
+        if (!generation.isIntegralNumber() || !generation.canConvertToLong() || value <= 0
+                || (trackedGeneration != null && value != trackedGeneration)) throw invalid();
+        return new DeadlineObservation(status, value);
+    }
+
     /** Freshly verified for one request. The scoped credential stays inside this adapter. */
     public final class Membership {
         private final SottoClient.OrganisationCredential credential;
