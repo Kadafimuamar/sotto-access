@@ -5,12 +5,15 @@ import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -118,8 +121,44 @@ class TemporaryAccessIT {
                 awaitStatus(db, id, "removed");
                 assertThat(workflowState(db, id)).isEqualTo("Fulfilled");
                 assertThat(request(requesterWeb, history, null).body()).contains("Sotto confirmed removal of the temporary grant");
+                verifyArchivedDecision(pg, temp, org, id, generation, proposed, agreed);
+                call(api, SOTTO.resolve("/environments/" + environment + "/grant"), "GET", requester.cookie(), null, 200);
             }
         }
+    }
+
+    private static void verifyArchivedDecision(PostgreSQLContainer pg, Path temp, String org, UUID id,
+                                               long generation, Instant proposed, Instant agreed) throws Exception {
+        databaseCommand(pg, "pg_dump", "-U", "sotto_access", "-d", "sotto_access", "-Fc",
+                "-n", "access", "-f", "/tmp/access.dump");
+        databaseCommand(pg, "createdb", "-U", "postgres", "-T", "template0", "recovered");
+        databaseCommand(pg, "psql", "-X", "-U", "postgres", "-d", "recovered", "-v", "ON_ERROR_STOP=1",
+                "-c", "REVOKE ALL ON DATABASE recovered FROM PUBLIC; GRANT CONNECT ON DATABASE recovered TO sotto_access; "
+                        + "REVOKE ALL ON SCHEMA public FROM PUBLIC; CREATE SCHEMA access AUTHORIZATION sotto_access");
+        CloudArchiveFixture.restore(pg, temp);
+
+        var source = new DriverManagerDataSource(
+                "jdbc:postgresql://" + pg.getHost() + ":" + pg.getMappedPort(5432) + "/recovered",
+                "sotto_access", "fixture");
+        var recovered = new JdbcTemplate(source);
+        assertThat(recovered.queryForObject("""
+                SELECT restore_check_at IS NOT NULL FROM access.organisation_connections WHERE org_id = ?
+                """, Boolean.class, org)).isTrue();
+        assertThat(recovered.queryForObject("""
+                SELECT r.requested_end_at, h.approved_end_at, r.tracked_grant_generation, r.observed_deadline_status
+                FROM access.access_requests r JOIN access.request_history h ON h.request_id = r.id
+                WHERE r.id = ? AND h.state = 'Approved'
+                """, (rs, row) -> {
+            assertThat(rs.getObject(1, OffsetDateTime.class).toInstant()).isEqualTo(proposed);
+            assertThat(rs.getObject(2, OffsetDateTime.class).toInstant()).isEqualTo(agreed);
+            assertThat(rs.getLong(3)).isEqualTo(generation);
+            return rs.getString(4);
+        }, id)).isEqualTo("removed");
+    }
+
+    private static void databaseCommand(PostgreSQLContainer pg, String... command) throws Exception {
+        var result = pg.execInContainer(command);
+        assertThat(result.getExitCode()).as("%s: %s", command[0], result.getStderr()).isZero();
     }
 
     private static void share(HttpClient api, Owner owner, URI endpoint, String recipient) throws Exception {
