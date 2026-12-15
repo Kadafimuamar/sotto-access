@@ -144,7 +144,7 @@ class TemporaryAccessIT {
         assertThat(recovered.queryForObject("""
                 SELECT restore_check_at IS NOT NULL FROM access.organisation_connections WHERE org_id = ?
                 """, Boolean.class, org)).isTrue();
-        assertThat(recovered.queryForObject("""
+        String status = recovered.queryForObject("""
                 SELECT r.requested_end_at, h.approved_end_at, r.tracked_grant_generation, r.observed_deadline_status
                 FROM access.access_requests r JOIN access.request_history h ON h.request_id = r.id
                 WHERE r.id = ? AND h.state = 'Approved'
@@ -153,7 +153,8 @@ class TemporaryAccessIT {
             assertThat(rs.getObject(2, OffsetDateTime.class).toInstant()).isEqualTo(agreed);
             assertThat(rs.getLong(3)).isEqualTo(generation);
             return rs.getString(4);
-        }, id)).isEqualTo("removed");
+        }, id);
+        assertThat(status).isEqualTo("removed");
     }
 
     private static void databaseCommand(PostgreSQLContainer pg, String... command) throws Exception {
