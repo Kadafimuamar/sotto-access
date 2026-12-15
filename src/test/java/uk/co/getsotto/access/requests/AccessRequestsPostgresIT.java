@@ -19,6 +19,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -38,11 +39,13 @@ import uk.co.getsotto.access.organisations.OrganisationConnections;
 import uk.co.getsotto.access.organisations.OrganisationConnections.GrantCheck;
 import uk.co.getsotto.access.sotto.ConnectionApi;
 import uk.co.getsotto.access.sotto.SottoClient.Failure;
+import uk.co.getsotto.access.sotto.WorkflowDelegation;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static uk.co.getsotto.access.requests.AccessRequests.Action.*;
 import static uk.co.getsotto.access.sotto.ConnectionApi.GrantStatus.*;
@@ -106,7 +109,7 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
-    void temporaryApprovalPreservesTheProposalAndRejectsElapsedOrUnreviewedDecisions() {
+    void temporaryApprovalPreservesTheProposalAndRejectsElapsedOrUnreviewedDecisions() throws Exception {
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
         authorise(reviewer, ConnectionApi.Role.ADMIN);
         var proposed = Instant.parse("2099-12-01T10:00:00Z");
@@ -118,8 +121,38 @@ class AccessRequestsPostgresIT {
 
         var id = requests.submit(actor, org, "env", "handover", proposed).open().id();
         assertThat(requests.detail(reviewer, id).temporary().requestedEnd()).isEqualTo(proposed);
-        assertThatThrownBy(() -> requests.workflowAct(reviewer, id, UUID.randomUUID(), APPROVE, "Pending", null))
-                .isInstanceOf(AccessRequests.WorkflowConflict.class);
+        String token = "a".repeat(43);
+        var delegation = mock(WorkflowDelegation.class);
+        when(delegation.authenticateForAction(token)).thenReturn(reviewer);
+        var mvc = MockMvcBuilders.standaloneSetup(new WorkflowActionController(delegation, requests)).build();
+        var key = UUID.randomUUID();
+        String actionPath = "/api/workflow/v1/requests/" + id + "/actions";
+        mvc.perform(post(actionPath).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action":"approve","expectedState":"Pending"}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("conflict"))
+                .andExpect(jsonPath("$.currentState").value("Pending"))
+                .andExpect(jsonPath("$.browserPath").value("/requests/" + id));
+        assertThat(db.queryForObject("SELECT count(*) FROM workflow_action_retries WHERE retry_key = ?", Long.class, key))
+                .isZero();
+        mvc.perform(post(actionPath).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action":"approve","expectedState":"Approved"}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.browserPath").doesNotHaveJsonPath());
+        when(delegation.authenticateForAction(token)).thenReturn(actor);
+        mvc.perform(post(actionPath).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action":"approve","expectedState":"Pending"}
+                                """))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.browserPath").doesNotHaveJsonPath());
         assertThatThrownBy(() -> requests.act(reviewer, id, APPROVE, null, Instant.EPOCH))
                 .isInstanceOf(AccessRequests.InvalidTemporaryEnd.class);
         assertThat(requests.detail(reviewer, id).history()).extracting(AccessRequests.Event::state).containsExactly("Pending");

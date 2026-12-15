@@ -18,6 +18,7 @@ import org.springframework.transaction.CannotCreateTransactionException;
 import uk.co.getsotto.access.environments.EnvironmentCatalogue;
 import uk.co.getsotto.access.identity.SottoIdentity;
 import uk.co.getsotto.access.organisations.WorkflowCursors;
+import uk.co.getsotto.access.sotto.ConnectionApi.Eligibility;
 import uk.co.getsotto.access.sotto.WorkflowDelegation;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,6 +72,25 @@ class WorkflowReadControllerTest {
         mvc.perform(lookup).andExpect(status().isOk())
                 .andExpect(jsonPath("$.temporaryAccess.status").value("overdue"))
                 .andExpect(jsonPath("$.temporaryAccess.recordedEnd").exists());
+    }
+
+    @Test
+    void historyOffersTheBrowserHandoffOnlyToReviewersOfPendingTemporaryRequests() throws Exception {
+        UUID id = UUID.randomUUID();
+        var request = new AccessRequests.Request("Development", "requester", null, "Pending");
+        var temporary = new AccessRequests.Temporary(Instant.parse("2099-12-01T10:00:00Z"), null, null, null);
+        var canReview = new Eligibility(false, true, true, false);
+        var cannotReview = new Eligibility(false, false, true, false);
+        when(requests.detail(actor, id)).thenReturn(
+                new AccessRequests.Detail(request, List.of(), false, false, null, null, canReview, "team", "env", temporary, true),
+                new AccessRequests.Detail(request, List.of(), false, false, null, null, cannotReview, "team", "env", temporary, false),
+                new AccessRequests.Detail(request, List.of(), false, false, null, null, canReview, "team", "env"));
+        var lookup = get("/access" + API + "/requests/" + id).contextPath("/access")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + TOKEN);
+        mvc.perform(lookup).andExpect(status().isOk())
+                .andExpect(jsonPath("$.browserPath").value("/access/requests/" + id));
+        mvc.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.browserPath").doesNotHaveJsonPath());
+        mvc.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.browserPath").doesNotHaveJsonPath());
     }
 
     @Test

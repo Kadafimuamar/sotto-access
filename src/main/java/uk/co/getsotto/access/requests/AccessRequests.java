@@ -102,8 +102,14 @@ class AccessRequests {
     static final class WorkflowInvalid extends RuntimeException {}
     static final class WorkflowConflict extends RuntimeException {
         private final String state;
-        WorkflowConflict(String state) { this.state = state; }
+        private final UUID browserRequest;
+        WorkflowConflict(String state) { this(state, null); }
+        WorkflowConflict(String state, UUID browserRequest) {
+            this.state = state;
+            this.browserRequest = browserRequest;
+        }
         String state() { return state; }
+        UUID browserRequest() { return browserRequest; }
     }
 
     static final class Missing extends RuntimeException {}
@@ -344,7 +350,7 @@ class AccessRequests {
             }
             OffsetDateTime decisionAt = null;
             if (temporaryApproval) {
-                if (retry != null) throw new WorkflowConflict(state);
+                if (retry != null) throw new WorkflowConflict(state, id);
                 if (approved == null) throw new InvalidTemporaryEnd("Choose an end time before approving temporary access.");
                 if (!temporaryAvailable) throw new InvalidTemporaryEnd("Temporary approval is currently unavailable for this environment.");
                 decisionAt = databaseNow();

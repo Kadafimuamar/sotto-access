@@ -56,7 +56,8 @@ class WorkflowReadController {
     record Transition(String state, String actor, Instant at, String closureReason, String declineNote) {}
     record History(UUID id, String organisation, String environment, String label, String requester, String reason,
                    String state, List<Transition> events,
-                   @JsonInclude(JsonInclude.Include.NON_NULL) AccessRequests.Temporary temporaryAccess) {}
+                   @JsonInclude(JsonInclude.Include.NON_NULL) AccessRequests.Temporary temporaryAccess,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) String browserPath) {}
     private record Scope(SottoIdentity actor, String org, String collection) {}
     private static final class UnsupportedVersion extends RuntimeException {}
     private static final class InvalidInput extends RuntimeException {}
@@ -115,8 +116,9 @@ class WorkflowReadController {
         var record = detail.request();
         var events = detail.history().stream().map(event ->
                 new Transition(event.state(), event.actor(), event.at(), event.closureReason(), event.declineNote())).toList();
+        String path = detail.temporary() != null && detail.canReview() ? browserPath(request, requestId) : null;
         return new History(requestId, detail.org(), detail.environmentId(), record.label(), record.requester(),
-                record.reason(), record.state(), events, detail.temporary());
+                record.reason(), record.state(), events, detail.temporary(), path);
     }
 
     private Scope scope(String version, String org, String collection, HttpServletRequest request) {
@@ -136,6 +138,10 @@ class WorkflowReadController {
         var bearer = BEARER.matcher(values.nextElement());
         if (values.hasMoreElements() || !bearer.matches()) throw new WorkflowDelegation.Invalid();
         return bearer.group(1);
+    }
+
+    static String browserPath(HttpServletRequest request, UUID id) {
+        return request.getContextPath() + "/requests/" + id;
     }
 
     static UUID requestId(String id) {
