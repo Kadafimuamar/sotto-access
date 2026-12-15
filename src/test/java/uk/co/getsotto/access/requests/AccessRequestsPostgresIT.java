@@ -106,6 +106,31 @@ class AccessRequestsPostgresIT {
     }
 
     @Test
+    void temporaryApprovalPreservesTheProposalAndRejectsElapsedOrUnreviewedDecisions() {
+        var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
+        authorise(reviewer, ConnectionApi.Role.ADMIN);
+        var proposed = Instant.parse("2099-12-01T10:00:00Z");
+        var approved = proposed.minus(Duration.ofHours(1));
+        assertThat(requests.submit(actor, org, "env", "handover", proposed).problem()).contains("unavailable");
+        when(connections.temporarySupported(org, attempt, "env", actor.userId())).thenReturn(true);
+        assertThat(requests.inspect(actor, org, "env").temporaryAvailable()).isTrue();
+        assertThat(requests.submit(actor, org, "env", "handover", Instant.EPOCH).open()).isNull();
+
+        var id = requests.submit(actor, org, "env", "handover", proposed).open().id();
+        assertThat(requests.detail(reviewer, id).temporary().requestedEnd()).isEqualTo(proposed);
+        assertThatThrownBy(() -> requests.workflowAct(reviewer, id, UUID.randomUUID(), APPROVE, "Pending", null))
+                .isInstanceOf(AccessRequests.WorkflowConflict.class);
+        assertThatThrownBy(() -> requests.act(reviewer, id, APPROVE, null, Instant.EPOCH))
+                .isInstanceOf(AccessRequests.InvalidTemporaryEnd.class);
+        assertThat(requests.detail(reviewer, id).history()).extracting(AccessRequests.Event::state).containsExactly("Pending");
+
+        assertThat(requests.act(reviewer, id, APPROVE, null, approved)).isTrue();
+        var detail = requests.detail(actor, id);
+        assertThat(detail.temporary()).isEqualTo(new AccessRequests.Temporary(proposed, approved, "awaiting_grant", null));
+        assertThat(detail.history()).extracting(AccessRequests.Event::state).containsExactly("Pending", "Approved");
+    }
+
+    @Test
     void grantDigestCoalescesOverdueApprovalsAndRequiresFreshEvidenceAndReviewAccess() throws Exception {
         Instant threshold = Instant.parse("2090-02-02T00:00:00Z");
         var reviewer = new SottoIdentity(actor.issuer(), "reviewer");
