@@ -90,6 +90,25 @@ class SottoClientTest {
     }
 
     @Test
+    void deadlineSupportRequiresTheFieldAndAcceptsAnExplicitNull() throws Exception {
+        respond(200, """
+                {"status":"unavailable","grant_generation":null,"deadline_at":null}
+                """, null);
+        var status = new ConnectionApi(client).grantDeadlineStatus("team-1", "sac_test", "dev", "alice", null);
+        assertThat(status.supported()).isTrue();
+        assertThat(status.deadlineAt()).isNull();
+    }
+
+    @Test
+    void deadlineStatusReadsTheExactInstant() throws Exception {
+        respond(200, """
+                {"status":"scheduled","grant_generation":42,"deadline_at":"2090-02-02T01:00:00.123456789+01:00"}
+                """, null);
+        var status = new ConnectionApi(client).grantDeadlineStatus("team-1", "sac_test", "dev", "alice", null);
+        assertThat(status.deadlineAt()).isEqualTo(java.time.Instant.parse("2090-02-02T00:00:00.123456789Z"));
+    }
+
+    @Test
     void deadlineStatusRejectsAReceiptForAReplacementGrant() throws Exception {
         respond(200, """
                 {"status":"removed","grant_generation":43}
