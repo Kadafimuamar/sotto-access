@@ -101,6 +101,8 @@ class TemporaryAccessIT {
                 assertThat(request(requesterWeb, history, null).body()).contains("Access may still be active");
                 call(api, SOTTO.resolve("/environments/" + environment + "/grant"), "GET", requester.cookie(), null, 200);
 
+                // Fence any in-flight reconciliation so the test cannot observe removal before re-grant.
+                db.update("UPDATE access_requests SET next_check_at = clock_timestamp() + interval '10 minutes' WHERE id = ?", id);
                 var snapshot = ProtocolFixture.JSON.readTree(call(api, SOTTO.resolve("/environments/" + environment + "/secrets"),
                         "GET", owner.cookie(), null, 200).body());
                 call(api, SOTTO.resolve("/environments/" + environment + "/rotate"), "POST", owner.cookie(), """
@@ -109,8 +111,10 @@ class TemporaryAccessIT {
                         """.formatted(snapshot.required("revision").asLong(), owner.identity().userId(),
                         requesterId, generation, revision), 200);
                 call(api, SOTTO.resolve("/environments/" + environment + "/grant"), "GET", requester.cookie(), null, 404);
-                // Replace the grant before Access needs to observe the old confirmation.
                 share(api, owner, grant, requesterId);
+                assertThat(db.queryForObject("SELECT observed_deadline_status FROM access_requests WHERE id = ?",
+                        String.class, id)).isEqualTo("overdue");
+                db.update("UPDATE access_requests SET next_check_at = clock_timestamp() WHERE id = ?", id);
                 awaitStatus(db, id, "removed");
                 assertThat(workflowState(db, id)).isEqualTo("Fulfilled");
                 assertThat(request(requesterWeb, history, null).body()).contains("Sotto confirmed removal of the temporary grant");
