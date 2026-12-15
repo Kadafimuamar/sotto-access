@@ -26,20 +26,20 @@
         <th:block th:if="${temporary != null}">
             <th:block th:if="${temporary.requestedEnd != null}">
                 <dt>Requested end</dt>
-                <dd><time th:datetime="${temporary.requestedEnd}"
-                          th:text="${#temporals.format(temporary.requestedEnd, 'd MMM uuuu, HH:mm:ss z', 'UTC')}"></time>
+                <dd><time data-exact-time th:datetime="${temporary.requestedEnd}"
+                          th:text="${temporary.requestedEnd}"></time>
                     <span th:if="${requestedDuration}" th:text="|(${requestedDuration} from submission)|"></span></dd>
             </th:block>
             <th:block th:if="${temporary.approvedEnd != null}">
                 <dt>Approved end</dt>
-                <dd><time th:datetime="${temporary.approvedEnd}"
-                          th:text="${#temporals.format(temporary.approvedEnd, 'd MMM uuuu, HH:mm:ss z', 'UTC')}"></time>
+                <dd><time data-exact-time th:datetime="${temporary.approvedEnd}"
+                          th:text="${temporary.approvedEnd}"></time>
                     <span th:if="${approvedDuration}" th:text="|(${approvedDuration} from approval)|"></span></dd>
             </th:block>
             <th:block th:if="${temporary.recordedEnd != null}">
                 <dt>Recorded grant deadline</dt>
-                <dd><time th:datetime="${temporary.recordedEnd}"
-                          th:text="${#temporals.format(temporary.recordedEnd, 'd MMM uuuu, HH:mm:ss z', 'UTC')}"></time></dd>
+                <dd><time data-exact-time th:datetime="${temporary.recordedEnd}"
+                          th:text="${temporary.recordedEnd}"></time></dd>
             </th:block>
             <th:block th:if="${temporary.status != null}">
                 <dt>Temporary access status</dt>

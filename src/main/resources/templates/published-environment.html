@@ -37,10 +37,14 @@
                   th:aria-describedby="${hasReasonError ? 'reason-error reason-help' : 'reason-help'}"
                   th:aria-invalid="${hasReasonError ? 'true' : null}" th:text="${reason}"></textarea>
         <small id="reason-count" role="status" data-limit="500" hidden></small>
-        <th:block th:if="${page.temporaryAvailable()}">
+        <th:block th:if="${page.temporaryAvailable() or (requestedEnd != null and !requestedEnd.isBlank())}">
             <label for="requested-end">Access end time (optional)</label>
-            <small id="requested-end-help">Leave blank for permanent access. Enter an ISO 8601 date and time
-                with a UTC offset, such as 2027-01-15T17:00:00Z (UTC) or 2027-01-15T18:00:00+01:00.</small>
+            <small id="requested-end-help">
+                <span th:if="${page.temporaryAvailable()}">Leave blank for permanent access. Enter an ISO 8601 date and time
+                    with a UTC offset, such as 2027-01-15T17:00:00Z (UTC) or 2027-01-15T18:00:00+01:00.</span>
+                <span th:unless="${page.temporaryAvailable()}">Temporary requests are currently unavailable.
+                    Clear the end time only if you want to request permanent access.</span>
+            </small>
             <input id="requested-end" name="requestedEnd" type="text" th:value="${requestedEnd}"
                    th:aria-describedby="${requestEndError != null ? 'request-end-error requested-end-help' : 'requested-end-help'}"
                    th:aria-invalid="${requestEndError != null ? 'true' : null}">
